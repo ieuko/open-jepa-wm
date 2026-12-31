@@ -38,9 +38,36 @@ Per-seed training logs and evaluation metrics are in [`results/pusht/`](results/
 
 ## Model
 
-- **Encoder (`FactorizedTokenEncoder`, 189k params)**: lightweight ResNet stem on inverted `48x48` grayscale frames, attention pooling into 32 tokens, and a bounded block-Cayley metric projection (`BlockCayleyMetric`, singular values in `(0.65, 2.20)`). No final LayerNorm or L2 normalization, preserving latent distance scale for flat-L2 CEM.
-- **Predictor (`GatedResidualPredictor`, 200k–202k params)**: latent gated residual MLP with 2-frame history and a linear action skip connection.
-- **Loss (strict `-SG`)**: RBF kernel dispersion (`σ = 0.5`) with a hinge norm anchor and a light floor on the top-8 covariance eigenvalues, jointly trained with multi-horizon `log-cosh` rollout prediction and latent velocity consistency.
+```text
+Frame I_t (1×48×48)
+  └─► ResNet Stem (24×24×64) ─► 32-Head Spatial Attention (64-D) ─► Block-Cayley Projection ─► z_t (128-D)
+
+Latent Rollout (k = 1..H):
+  [z_t, z_t − z_{t-1}, a_t, a_{t-1}] ─► Gated Residual MLP + Linear Action Skip ─► ẑ_{t+1} (128-D)
+```
+
+### 1. Encoder (`FactorizedTokenEncoder`, 188,544 params)
+
+- **ResNet stem + 32-token attention pooling**: Each inverted grayscale frame (`1 - I_t`, `48×48`) passes through a small GroupNorm–SiLU ResNet stem (`48×48 → 24×24×64`). Thirty-two attention heads with learnable temperatures compute spatial softmax weights over the `24×24` grid and pool expected 2D coordinates (`64-D`). This lets the encoder track multiple scene parts without assuming a fixed object count or 2D rigid-body kinematics.
+- **Bounded Block-Cayley metric (`BlockCayleyMetric`)**: Under stop-gradient-free (`-SG`) training, an unconstrained linear projection tends to suffer singular-value collapse—shrinking task-relevant axes while stretching a few directions. Instead, we map `64-D → 128-D` via 4 orthogonal Cayley blocks (`M_g = Q_g U_g diag(s_g) V_g^T`, `U_g, V_g ∈ SO(16)`) whose singular values `s_g` are strictly bounded in `(0.65, 2.20)`. This keeps the projection well-conditioned (`κ < 3.4`), and omitting final `LayerNorm` or L2 normalization preserves Euclidean distance scale for planning.
+
+### 2. Predictor (`GatedResidualPredictor`, 199,680 / 201,984 params)
+
+- **2-frame history with dropout**: Because a single frame cannot represent velocity, the predictor takes `[z_t, m_t(z_t − z_{t-1}), a_t, m_t a_{t-1}, m_t]`, where `m_t ∈ {0, 1}` indicates whether a previous frame is present. During training, history is dropped 50% of the time (`m_t = 0`) so step-0 planning works cleanly without past frames.
+- **Near-identity gated residual + linear action skip**: A 2-layer `RMSNorm`–`SiLU` MLP (`hidden_dim = 256`) updates the latent state in FP32 as `ẑ_{t+1} = z_t + σ(g_t) ⊙ Δ_t + W_a [a_t, m_t a_{t-1}]`. Initializing the gate mostly closed (`σ(g_t) ≈ 0.1`) keeps stationary objects stable over 25–32 autoregressive steps, while the linear action skip `W_a` gives actions a direct gradient path into latent displacements and reduces multi-step control lag.
+
+### 3. Training without Stop-Gradient (`-SG`)
+
+Gradients flow symmetrically through both predicted latents `ẑ_{t+h}` and encoded future targets `z_{t+h}` (no `.detach()`, no EMA target network). Without care, minimizing prediction error alone collapses `z` to a constant—yet forcing equal variance across all 128 dimensions (as in isotropic regularizers like VICReg or SIGReg) fills unused axes with background noise and degrades long-horizon planning.
+
+We instead optimize `L = L_pred + 0.10 · L_reg` with an **isotropy-free** regularizer:
+
+- **Multi-horizon rollout + velocity loss (`L_pred`)**: `log-cosh` (`δ = 0.15`) autoregressive prediction error smoothly ramped from horizon `H = 2 → 32` and evaluated from two origins per 34-frame window, paired with step-to-step latent velocity matching (`ẑ_{t+h} − ẑ_{t+h-1}` vs `z_{t+h} − z_{t+h-1}`).
+- **Isotropy-free anti-collapse (`L_reg`)**: Fixed-bandwidth RBF kernel dispersion (`σ = 0.5`) on both individual frames and window means pushes distinct states apart without equalizing variance across all 128 axes; a quartic hinge norm anchor (`||z||² / D > 1`) prevents unbounded scale growth; and a light spectral floor (`γ = 0.45`) acts **only on the top 8 covariance singular values**, leaving the remaining 120 dimensions free to stay quiet.
+
+### 4. Planning (Flat-L2 CEM)
+
+At test time, the current observation and goal image are encoded into `128-D`. Isotropic Cross-Entropy Method (`300` candidates, `30` elites, `30` iterations, horizon `25`, replanned every `25` steps within a `50`-step budget) rolls out candidate action sequences in latent space and directly minimizes `||ẑ_{t+25} − z_goal||²`—with no reward model, learned value head, or task-specific cost shaping.
 
 ## Usage
 
