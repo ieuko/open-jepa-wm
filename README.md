@@ -42,7 +42,7 @@ Per-seed training logs and evaluation metrics are in [`results/pusht/`](results/
 
 A lightweight ResNet stem maps each `48×48` grayscale frame to a `24×24` feature grid, where 32 spatial attention heads pool 2D token coordinates (64-D).
 
-Under stop-gradient-free (`-SG`) training, a standard linear layer tends to collapse along most singular directions. We instead project $64 \to 128$ dimensions through four block-orthogonal Cayley matrices (`BlockCayleyMetric`):
+Under stop-gradient-free (`-SG`) training, a standard linear layer tends to collapse along most singular directions. We instead split the features into four blocks and project $64 \to 128$ dimensions using linear maps with bounded singular values (`BlockCayleyMetric`):
 
 $$
 M_g = Q_g U_g \mathrm{diag}(s_g) V_g^\top, \qquad s_g \in (0.65, 2.20)
