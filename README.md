@@ -12,7 +12,7 @@ The same domain-agnostic architecture and training hyperparameters run unmodifie
 
 Models are trained for 15,000 steps on disjoint splits (`80%` train / `10%` probe / `10%` held-out validation) and evaluated with 200-episode open-loop flat-L2 CEM planning (horizon 25, 50-step budget), averaged over 3 training seeds (`42, 43, 44`).
 
-| Environment | Task | Params | Success Rate | 32-Step R² |
+| Environment | Task | Params | Success Rate | 32-Step $R^2$ |
 |---|---|---:|---:|---:|
 | **PushT** (`swm/PushT-v1`) | 2D contact pushing | 388k | **90.2% ± 0.6%** | 0.950 |
 | **TwoRoom** (`swm/TwoRoom-v1`) | 2D doorway navigation | 388k | **98.2% ± 1.5%** | 0.990 |
@@ -23,7 +23,7 @@ Models are trained for 15,000 steps on disjoint splits (`80%` train / `10%` prob
 
 Trained and evaluated under matching visual noise with no invariance loss (200 episodes):
 
-| Environment | Clean (15k) | Gaussian Noise (`σ = 0.12`) | Moving Shapes |
+| Environment | Clean (15k) | Gaussian Noise ($\sigma = 0.12$) | Moving Shapes |
 |---|---:|---:|---:|
 | PushT | 90.2% | 83.5% | 84.0% |
 | TwoRoom | 98.2% | 94.5% | 97.5% |
@@ -31,43 +31,47 @@ Trained and evaluated under matching visual noise with no invariance loss (200 e
 | OGBench-Cube | 76.5% | 66.0% | 67.5% |
 
 Known limitations:
-- Long-horizon rollouts on unseen out-of-distribution PushT contact trajectories remain limited (`32-Step R² = 0.31`).
+- Long-horizon rollouts on unseen out-of-distribution PushT contact trajectories remain limited (32-step $R^2 = 0.31$).
 - On Reacher, moving background shapes occlude the thin 2-pixel arm against the checkerboard floor, dropping 6k success to `29.0%` without an explicit invariance objective.
 
 Per-seed training logs and evaluation metrics are in [`results/pusht/`](results/pusht/), [`results/tworoom/`](results/tworoom/), [`results/reacher/`](results/reacher/), and [`results/ogbench_cube/`](results/ogbench_cube/).
 
 ## Model
 
-```text
-Frame I_t (1×48×48)
-  └─► ResNet Stem (24×24×64) ─► 32-Head Spatial Attention (64-D) ─► Block-Cayley Projection ─► z_t (128-D)
+### 1. Encoder (~189k params)
 
-Latent Rollout (k = 1..H):
-  [z_t, z_t − z_{t-1}, a_t, a_{t-1}] ─► Gated Residual MLP + Linear Action Skip ─► ẑ_{t+1} (128-D)
-```
+A lightweight ResNet stem maps each `48×48` grayscale frame to a `24×24` feature grid, where 32 spatial attention heads pool 2D token coordinates ($64\text{-D}$).
 
-### 1. Encoder (`FactorizedTokenEncoder`, 188,544 params)
+Under stop-gradient-free (`-SG`) training, a standard linear layer tends to collapse along most singular directions. We instead project $64\text{-D} \to 128\text{-D}$ through four block-orthogonal Cayley matrices (`BlockCayleyMetric`):
 
-- **ResNet stem + 32-token attention pooling**: Each inverted grayscale frame (`1 - I_t`, `48×48`) passes through a small GroupNorm–SiLU ResNet stem (`48×48 → 24×24×64`). Thirty-two attention heads with learnable temperatures compute spatial softmax weights over the `24×24` grid and pool expected 2D coordinates (`64-D`). This lets the encoder track multiple scene parts without assuming a fixed object count or 2D rigid-body kinematics.
-- **Bounded Block-Cayley metric (`BlockCayleyMetric`)**: Under stop-gradient-free (`-SG`) training, an unconstrained linear projection tends to suffer singular-value collapse—shrinking task-relevant axes while stretching a few directions. Instead, we map `64-D → 128-D` via 4 orthogonal Cayley blocks (`M_g = Q_g U_g diag(s_g) V_g^T`, `U_g, V_g ∈ SO(16)`) whose singular values `s_g` are strictly bounded in `(0.65, 2.20)`. This keeps the projection well-conditioned (`κ < 3.4`), and omitting final `LayerNorm` or L2 normalization preserves Euclidean distance scale for planning.
+$$
+M_g = Q_g U_g \operatorname{diag}(s_g) V_g^\top, \qquad s_g \in (0.65,\, 2.20)
+$$
 
-### 2. Predictor (`GatedResidualPredictor`, 199,680 / 201,984 params)
+where $Q_g$ is a fixed semi-orthogonal frame and $U_g, V_g \in \mathrm{SO}(16)$ are parameterized via the Cayley transform. Bounding $s_g$ keeps the latent metric well-conditioned, and omitting final `LayerNorm` or $\ell_2$ normalization preserves Euclidean distance scale for planning.
 
-- **2-frame history with dropout**: Because a single frame cannot represent velocity, the predictor takes `[z_t, m_t(z_t − z_{t-1}), a_t, m_t a_{t-1}, m_t]`, where `m_t ∈ {0, 1}` indicates whether a previous frame is present. During training, history is dropped 50% of the time (`m_t = 0`) so step-0 planning works cleanly without past frames.
-- **Near-identity gated residual + linear action skip**: A 2-layer `RMSNorm`–`SiLU` MLP (`hidden_dim = 256`) updates the latent state in FP32 as `ẑ_{t+1} = z_t + σ(g_t) ⊙ Δ_t + W_a [a_t, m_t a_{t-1}]`. Initializing the gate mostly closed (`σ(g_t) ≈ 0.1`) keeps stationary objects stable over 25–32 autoregressive steps, while the linear action skip `W_a` gives actions a direct gradient path into latent displacements and reduces multi-step control lag.
+### 2. Predictor (~200k params)
 
-### 3. Training without Stop-Gradient (`-SG`)
+To infer velocity from grayscale frames, the predictor takes a 2-frame history $(z_t,\, z_t - z_{t-1},\, a_t,\, a_{t-1})$, dropping the previous frame 50% of the time during training so step-0 planning works without history. A 2-layer residual MLP updates the latent state as:
 
-Gradients flow symmetrically through both predicted latents `ẑ_{t+h}` and encoded future targets `z_{t+h}` (no `.detach()`, no EMA target network). Without care, minimizing prediction error alone collapses `z` to a constant—yet forcing equal variance across all 128 dimensions (as in isotropic regularizers like VICReg or SIGReg) fills unused axes with background noise and degrades long-horizon planning.
+$$
+\hat{z}_{t+1} = z_t + \sigma(g_t) \odot \Delta_t + W_a [a_t;\, a_{t-1}]
+$$
 
-We instead optimize `L = L_pred + 0.10 · L_reg` with an **isotropy-free** regularizer:
+The gate $\sigma(g_t)$ is initialized near $0.1$ so stationary objects do not drift over long rollouts, while the linear skip $W_a$ gives actions a direct path into latent displacements.
 
-- **Multi-horizon rollout + velocity loss (`L_pred`)**: `log-cosh` (`δ = 0.15`) autoregressive prediction error smoothly ramped from horizon `H = 2 → 32` and evaluated from two origins per 34-frame window, paired with step-to-step latent velocity matching (`ẑ_{t+h} − ẑ_{t+h-1}` vs `z_{t+h} − z_{t+h-1}`).
-- **Isotropy-free anti-collapse (`L_reg`)**: Fixed-bandwidth RBF kernel dispersion (`σ = 0.5`) on both individual frames and window means pushes distinct states apart without equalizing variance across all 128 axes; a quartic hinge norm anchor (`||z||² / D > 1`) prevents unbounded scale growth; and a light spectral floor (`γ = 0.45`) acts **only on the top 8 covariance singular values**, leaving the remaining 120 dimensions free to stay quiet.
+### 3. Stop-Gradient-Free Loss (`-SG`) & Planning
 
-### 4. Planning (Flat-L2 CEM)
+Gradients flow through both predictions $\hat{z}_{t+h}$ and encoded targets $z_{t+h}$ (no `.detach()`, no EMA target network):
 
-At test time, the current observation and goal image are encoded into `128-D`. Isotropic Cross-Entropy Method (`300` candidates, `30` elites, `30` iterations, horizon `25`, replanned every `25` steps within a `50`-step budget) rolls out candidate action sequences in latent space and directly minimizes `||ẑ_{t+25} − z_goal||²`—with no reward model, learned value head, or task-specific cost shaping.
+$$
+\mathcal{L} = \mathcal{L}_{\text{pred}} + \lambda \mathcal{L}_{\text{reg}}
+$$
+
+- **Prediction ($\mathcal{L}_{\text{pred}}$)**: Multi-horizon `log-cosh` rollout error ($h = 1 \dots 32$) plus latent velocity matching between $(\hat{z}_{t+h} - \hat{z}_{t+h-1})$ and $(z_{t+h} - z_{t+h-1})$.
+- **Anti-collapse ($\mathcal{L}_{\text{reg}}$)**: Equalizing variance across all 128 dimensions (as in VICReg or SIGReg) fills unused axes with background noise. Instead, we combine RBF kernel repulsion $\exp(-\lVert z_i - z_j \rVert_2^2 / 2\sigma^2)$, a soft hinge norm bound $\lVert z \rVert_2^2 / D \le 1$, and a variance floor on **only the top 8 covariance eigenvalues**, leaving the remaining dimensions free to stay quiet.
+
+At test time, isotropic CEM rolls out candidate action sequences over horizon $H = 25$ and minimizes $\lVert \hat{z}_{t+H} - z_{\text{goal}} \rVert_2^2$ directly, with no reward model or value head.
 
 ## Usage
 
