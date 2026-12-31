@@ -10,7 +10,7 @@ The same domain-agnostic architecture and training hyperparameters run unmodifie
 
 ## Results
 
-Models are trained for 15,000 steps on disjoint splits (`80%` train / `10%` probe / `10%` held-out validation) and evaluated with 200-episode open-loop flat-L2 CEM planning (horizon 25, 50-step budget), averaged over 3 training seeds (`42, 43, 44`).
+Models are trained for 15,000 steps on disjoint splits (`80%` train / `10%` probe / `10%` held-out validation) and evaluated with 200-episode open-loop flat-L2 CEM planning (horizon 25, 50-step budget), averaged over 3 training seeds (`42, 43, 44`). Because this uses a unified `48x48` grayscale (`frame_skip=1`, 30 CEM iterations, 200-episode) evaluation setup across all tasks, the numbers below are not an apples-to-apples comparison with the published LeWorldModel results.
 
 | Environment | Task | Params | Success Rate | 32-Step $R^2$ |
 |---|---|---:|---:|---:|
