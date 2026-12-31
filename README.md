@@ -40,38 +40,38 @@ Per-seed training logs and evaluation metrics are in [`results/pusht/`](results/
 
 ### 1. Encoder (~189k params)
 
-A lightweight ResNet stem maps each `48×48` grayscale frame to a `24×24` feature grid, where 32 spatial attention heads pool 2D token coordinates ($64\text{-D}$).
+A lightweight ResNet stem maps each `48×48` grayscale frame to a `24×24` feature grid, where 32 spatial attention heads pool 2D token coordinates (64-D).
 
-Under stop-gradient-free (`-SG`) training, a standard linear layer tends to collapse along most singular directions. We instead project $64\text{-D} \to 128\text{-D}$ through four block-orthogonal Cayley matrices (`BlockCayleyMetric`):
+Under stop-gradient-free (`-SG`) training, a standard linear layer tends to collapse along most singular directions. We instead project $64 \to 128$ dimensions through four block-orthogonal Cayley matrices (`BlockCayleyMetric`):
 
 $$
-M_g = Q_g U_g \operatorname{diag}(s_g) V_g^\top, \qquad s_g \in (0.65,\, 2.20)
+M_g = Q_g U_g \mathrm{diag}(s_g) V_g^\top, \qquad s_g \in (0.65, 2.20)
 $$
 
 where $Q_g$ is a fixed semi-orthogonal frame and $U_g, V_g \in \mathrm{SO}(16)$ are parameterized via the Cayley transform. Bounding $s_g$ keeps the latent metric well-conditioned, and omitting final `LayerNorm` or $\ell_2$ normalization preserves Euclidean distance scale for planning.
 
 ### 2. Predictor (~200k params)
 
-To infer velocity from grayscale frames, the predictor takes a 2-frame history $(z_t,\, z_t - z_{t-1},\, a_t,\, a_{t-1})$, dropping the previous frame 50% of the time during training so step-0 planning works without history. A 2-layer residual MLP updates the latent state as:
+To infer velocity from grayscale frames, the predictor takes a 2-frame history $(z_t, z_t - z_{t-1}, a_t, a_{t-1})$, dropping the previous frame 50% of the time during training so step-0 planning works without history. A 2-layer residual MLP updates the latent state as:
 
 $$
-\hat{z}_{t+1} = z_t + \sigma(g_t) \odot \Delta_t + W_a [a_t;\, a_{t-1}]
+\hat z_{t+1} = z_t + \sigma(g_t) \odot \Delta_t + W_a [a_t, a_{t-1}]
 $$
 
-The gate $\sigma(g_t)$ is initialized near $0.1$ so stationary objects do not drift over long rollouts, while the linear skip $W_a$ gives actions a direct path into latent displacements.
+The gate $\sigma(g_t)$ is initialized near 0.1 so stationary objects do not drift over long rollouts, while the linear skip $W_a$ gives actions a direct path into latent displacements.
 
 ### 3. Stop-Gradient-Free Loss (`-SG`) & Planning
 
-Gradients flow through both predictions $\hat{z}_{t+h}$ and encoded targets $z_{t+h}$ (no `.detach()`, no EMA target network):
+Gradients flow through both predictions $\hat z_{t+h}$ and encoded targets $z_{t+h}$ (no `.detach()`, no EMA target network):
 
 $$
-\mathcal{L} = \mathcal{L}_{\text{pred}} + \lambda \mathcal{L}_{\text{reg}}
+\mathcal L = \mathcal L_{\mathrm{pred}} + \lambda \mathcal L_{\mathrm{reg}}
 $$
 
-- **Prediction ($\mathcal{L}_{\text{pred}}$)**: Multi-horizon `log-cosh` rollout error ($h = 1 \dots 32$) plus latent velocity matching between $(\hat{z}_{t+h} - \hat{z}_{t+h-1})$ and $(z_{t+h} - z_{t+h-1})$.
-- **Anti-collapse ($\mathcal{L}_{\text{reg}}$)**: Equalizing variance across all 128 dimensions (as in VICReg or SIGReg) fills unused axes with background noise. Instead, we combine RBF kernel repulsion $\exp(-\lVert z_i - z_j \rVert_2^2 / 2\sigma^2)$, a soft hinge norm bound $\lVert z \rVert_2^2 / D \le 1$, and a variance floor on **only the top 8 covariance eigenvalues**, leaving the remaining dimensions free to stay quiet.
+- **Prediction ($\mathcal L_{\mathrm{pred}}$)**: Multi-horizon `log-cosh` rollout error ($h = 1, \dots, 32$) plus latent velocity matching between $(\hat z_{t+h} - \hat z_{t+h-1})$ and $(z_{t+h} - z_{t+h-1})$.
+- **Anti-collapse ($\mathcal L_{\mathrm{reg}}$)**: Equalizing variance across all 128 dimensions (as in VICReg or SIGReg) fills unused axes with background noise. Instead, we combine RBF kernel repulsion $\exp(-\lVert z_i - z_j \rVert_2^2 / 2\sigma^2)$, a soft hinge norm bound $\lVert z \rVert_2^2 / D \le 1$, and a variance floor on **only the top 8 covariance eigenvalues**, leaving the remaining dimensions free to stay quiet.
 
-At test time, isotropic CEM rolls out candidate action sequences over horizon $H = 25$ and minimizes $\lVert \hat{z}_{t+H} - z_{\text{goal}} \rVert_2^2$ directly, with no reward model or value head.
+At test time, isotropic CEM rolls out candidate action sequences over horizon $H = 25$ and minimizes $\lVert \hat z_{t+H} - z_{\mathrm{goal}} \rVert_2^2$ directly, with no reward model or value head.
 
 ## Usage
 
